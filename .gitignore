@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+gridpop-tasks/
+test-outputs/
+*.tmp
