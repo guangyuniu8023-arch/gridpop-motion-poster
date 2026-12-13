@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Single-command offline bundle & audio builder for GridPop Motion Poster.
+"""Single-command fixed renderer for GridPop Motion Poster.
 
-Pure local offline file processing with zero external network calls
-and zero required third-party packages (uses PIL/numpy opportunistically):
-- Reads inline JSON via --config-json (or --config <file|->)
-- Normalizes source photo orientation & resolution into bundle/assets/
+Pure local offline video & audio renderer with zero external network calls:
+- Reads inline JSON via --config-json (or --config / --image shorthand)
+- Normalizes source photo orientation & resolution
 - Synthesizes deterministic 128 BPM electronic beat + UI foley (or pure UI SFX) WAV track
-- Emits a 100% offline deterministic HTML/Canvas composition bundle (index.html + assets/ + hyperframes.json)
+- Emits a 100% offline HyperFrames HTML/Canvas2D bundle (bundle/index.html + assets/)
+- Directly renders 60fps H.264 + AAC MP4 (outputs/final.mp4) and 6-frame QA sheet (work/qa_keyframes.png)
 """
 from __future__ import annotations
 
@@ -15,9 +15,11 @@ import array
 from datetime import datetime
 import json
 import math
+import os
 from pathlib import Path
 import random
 import shutil
+import subprocess
 import sys
 import wave
 
@@ -34,18 +36,22 @@ except Exception:
     HAS_PIL = False
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
 SKILL_ROOT = SCRIPT_DIR.parent
 ENGINE_JS = SKILL_ROOT / "assets" / "js" / "gridpop-engine.js"
+FONTS_DIR = SKILL_ROOT / "assets" / "fonts"
 
 ALLOWED_MODES = {"gridpop", "editorial", "polaroid", "pure"}
 ALLOWED_THEMES = {"auto", "lilac", "lemon", "mint", "noir"}
 ALLOWED_AUDIO = {"electro", "sfx", "mute"}
 ALLOWED_ASPECTS = {"auto", "9:16", "1:1", "16:9"}
 ALLOWED_DENSITIES = {"fast", "balanced", "cinema"}
+ALLOWED_RENDERERS = {"auto", "python", "hyperframes"}
 ALLOWED_TOP_KEYS = {
     "source", "image", "mode", "theme", "audio", "aspect", "density",
     "title", "subtitle", "fps", "duration", "hold_seconds", "speed",
-    "seed", "show_names", "focal_point", "date_str",
+    "seed", "show_names", "focal_point", "date_str", "renderer",
 }
 
 ACT_GATES = {
@@ -620,6 +626,10 @@ def validate_and_normalize_config(raw: dict, base_dir: Path) -> tuple[dict, Path
     if density not in ALLOWED_DENSITIES:
         raise RenderError("INVALID_CONFIG", f"Invalid density {density!r}; expected one of {sorted(ALLOWED_DENSITIES)}.")
 
+    renderer = str(raw.get("renderer", "auto")).strip().lower()
+    if renderer not in ALLOWED_RENDERERS:
+        raise RenderError("INVALID_CONFIG", f"Invalid renderer {renderer!r}; expected one of {sorted(ALLOWED_RENDERERS)}.")
+
     fps = int(raw.get("fps", 60))
     if not (24 <= fps <= 60):
         raise RenderError("INVALID_CONFIG", f"fps must be 24..60, got {fps}.")
@@ -653,15 +663,209 @@ def validate_and_normalize_config(raw: dict, base_dir: Path) -> tuple[dict, Path
         "show_names": bool(raw.get("show_names", True)),
         "date_str": str(raw.get("date_str", "") or "").strip() or datetime.now().strftime("%Y.%m.%d"),
         "focal_point": focal_point,
+        "renderer": renderer,
     }
     return cfg, src_path
+
+
+def locate_ffmpeg() -> str | None:
+    env_bin = os.environ.get("FFMPEG_BINARY") or os.environ.get("FFMPEG_PATH")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for cand in ("/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/opt/homebrew/bin/ffmpeg"):
+        if Path(cand).is_file():
+            return cand
+    try:
+        import imageio_ffmpeg  # type: ignore
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).is_file():
+            return exe
+    except Exception:
+        pass
+    return None
+
+
+def _render_mp4_with_python_engine(
+    src_staged: Path,
+    file_name: str,
+    vid_w: int,
+    vid_h: int,
+    cfg: dict,
+    audio_wav: Path | None,
+    final_mp4_path: Path,
+    qa_keyframes_path: Path,
+    ffmpeg_bin: str | None,
+) -> dict:
+    """Run the deterministic 6-act Python Canvas engine and encode MP4 via ffmpeg."""
+    import gridpop_engine as gpe
+
+    with Image.open(src_staged) as im:
+        src_rgb = ImageOps.exif_transpose(im).convert("RGB")
+
+    engine = gpe.GridPopRenderer(src_rgb, vid_w, vid_h, cfg, FONTS_DIR, file_name=file_name)
+    fps = int(cfg["fps"])
+    dur = float(cfg["duration"])
+    total_frames = max(1, int(round(dur * fps)))
+
+    qa_times = [1.0, 3.6, 6.8, 11.8, 16.0, min(dur - 0.5, 18.7)]
+    qa_indices = {min(total_frames - 1, max(0, int(round(qt * fps)))): qt for qt in qa_times}
+    captured: list[tuple[float, str, "np.ndarray"]] = []
+
+    if ffmpeg_bin is None or cfg.get("renderer") == "hyperframes":
+        # Fast QA keyframe capture only (no video encode) when falling back to HyperFrames
+        sim_steps = 0
+        dt_sim = 1.0 / 60.0
+        for qt in qa_times:
+            target_step = int(round(qt * 60.0))
+            while sim_steps < target_step:
+                engine.step(dt_sim)
+                sim_steps += 1
+            captured.append((qt, engine.phase_code, engine.render_frame()))
+        gpe.save_keyframes_qa_sheet(qa_keyframes_path, captured)
+        return {"encoded": False, "theme": engine.theme["name"], "tasks_total": len(engine.tasks)}
+
+    final_mp4_path.parent.mkdir(parents=True, exist_ok=True)
+    ff_cmd = [
+        ffmpeg_bin, "-y",
+        "-loglevel", "error",
+        "-f", "rawvideo",
+        "-vcodec", "rawvideo",
+        "-s", f"{vid_w}x{vid_h}",
+        "-pix_fmt", "rgb24",
+        "-r", str(fps),
+        "-i", "-",
+    ]
+    if audio_wav is not None and audio_wav.is_file():
+        ff_cmd += ["-i", str(audio_wav), "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k", "-shortest"]
+    else:
+        ff_cmd += ["-an"]
+    ff_cmd += [
+        "-vcodec", "libx264",
+        "-preset", "veryfast",
+        "-crf", "18",
+        "-pix_fmt", "yuv420p",
+        "-movflags", "+faststart",
+        str(final_mp4_path),
+    ]
+
+    ff_log_path = qa_keyframes_path.parent / "ffmpeg.log"
+    ff_log_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(ff_log_path, "wb") as ff_err:
+        proc = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=ff_err)
+        assert proc.stdin is not None
+        dt_sim = 1.0 / 60.0
+        sim_steps = 0
+        try:
+            for f_idx in range(total_frames):
+                target_step = int(round((f_idx / float(fps)) * 60.0))
+                while sim_steps < target_step:
+                    engine.step(dt_sim)
+                    sim_steps += 1
+                rgb_frame = engine.render_frame()
+                if f_idx in qa_indices:
+                    captured.append((qa_indices[f_idx], engine.phase_code, rgb_frame.copy()))
+                proc.stdin.write(rgb_frame.tobytes())
+            proc.stdin.close()
+            ret = proc.wait()
+        except Exception as exc:
+            proc.kill()
+            raise RenderError("VIDEO_ENCODE_FAILED", f"FFmpeg video encoding failed: {exc}") from exc
+
+    if ret != 0 or not final_mp4_path.is_file() or final_mp4_path.stat().st_size < 1024:
+        err_msg = ff_log_path.read_text(encoding="utf-8", errors="replace")[-400:] if ff_log_path.is_file() else ""
+        raise RenderError("VIDEO_ENCODE_FAILED", f"FFmpeg exited with code {ret}: {err_msg}")
+
+    gpe.save_keyframes_qa_sheet(qa_keyframes_path, captured)
+    return {
+        "encoded": True,
+        "theme": engine.theme["name"],
+        "tasks_total": len(engine.tasks),
+        "tasks_done": engine.done_count,
+        "complete": engine.complete,
+        "final_cursors": len(engine.cursors),
+    }
 
 
 def run_pipeline(cfg: dict, src_path: Path, out_dir: Path) -> tuple[dict, int]:
     out_dir.mkdir(parents=True, exist_ok=True)
     bundle_dir = out_dir / "bundle"
+    work_dir = out_dir / "work"
+    outputs_dir = out_dir / "outputs"
+    work_dir.mkdir(parents=True, exist_ok=True)
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+
     bundle_meta = build_hyperframes_bundle(bundle_dir, src_path, cfg)
     vid_w, vid_h = bundle_meta["canvas"]
+    qa_keyframes_path = work_dir / "qa_keyframes.png"
+    final_mp4_path = outputs_dir / "final.mp4"
+
+    staged_photo = bundle_dir / "assets" / ("photo.png" if (bundle_dir / "assets" / "photo.png").is_file() else "photo.jpg")
+    if not staged_photo.is_file():
+        staged_photo = src_path
+
+    ffmpeg_bin = locate_ffmpeg()
+    use_python_direct = (cfg.get("renderer", "auto") != "hyperframes") and HAS_PIL and HAS_NUMPY and (ffmpeg_bin is not None)
+
+    py_meta: dict = {"encoded": False}
+    if HAS_PIL and HAS_NUMPY:
+        py_meta = _render_mp4_with_python_engine(
+            staged_photo,
+            src_path.name,
+            vid_w,
+            vid_h,
+            cfg,
+            bundle_meta["audio_wav"],
+            final_mp4_path,
+            qa_keyframes_path,
+            ffmpeg_bin if use_python_direct else None,
+        )
+
+    if py_meta.get("encoded"):
+        report = {
+            "status": "success",
+            "artifact": {
+                "path": str(final_mp4_path),
+                "relative_path": artifact_relative_path(final_mp4_path),
+                "format": "mp4",
+                "canvas": [vid_w, vid_h],
+                "fps": cfg["fps"],
+                "duration": cfg["duration"],
+                "bytes": final_mp4_path.stat().st_size,
+            },
+            "qa": {
+                "keyframes_sheet": str(qa_keyframes_path),
+                "keyframes_relative_path": artifact_relative_path(qa_keyframes_path),
+            },
+            "bundle": {
+                "path": str(bundle_dir),
+                "relative_path": artifact_relative_path(bundle_dir),
+                "entry_html": str(bundle_meta["entry_html"]),
+            },
+            "composition": {
+                "mode": cfg["mode"],
+                "theme": py_meta.get("theme", cfg["theme"]),
+                "audio": cfg["audio"],
+                "aspect": cfg["aspect"],
+                "title": cfg["title"],
+                "source_size": bundle_meta["source_size"],
+            },
+            "checks": {
+                "external_network_urls": 0,
+                "offline_only": True,
+                "deterministic_seed": cfg["seed"],
+                "audio_wav_ready": bundle_meta["audio_wav"] is not None,
+                "tasks_done": py_meta.get("tasks_done"),
+                "tasks_total": py_meta.get("tasks_total"),
+                "complete": py_meta.get("complete"),
+                "final_cursors": py_meta.get("final_cursors"),
+            },
+            "visual_review": "not_performed",
+        }
+        (out_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        return report, 0
 
     report = {
         "status": "needs_hyperframes_render",
@@ -675,6 +879,10 @@ def run_pipeline(cfg: dict, src_path: Path, out_dir: Path) -> tuple[dict, int]:
             "Video": {"Quality": "standard"},
             "Output": {"Format": "mp4", "Fps": cfg["fps"]},
         },
+        "qa": {
+            "keyframes_sheet": str(qa_keyframes_path) if qa_keyframes_path.is_file() else None,
+            "keyframes_relative_path": artifact_relative_path(qa_keyframes_path) if qa_keyframes_path.is_file() else None,
+        },
         "video": {
             "format": "mp4",
             "width": vid_w,
@@ -684,7 +892,7 @@ def run_pipeline(cfg: dict, src_path: Path, out_dir: Path) -> tuple[dict, int]:
         },
         "composition": {
             "mode": cfg["mode"],
-            "theme": cfg["theme"],
+            "theme": py_meta.get("theme", cfg["theme"]),
             "audio": cfg["audio"],
             "aspect": cfg["aspect"],
             "title": cfg["title"],
@@ -696,6 +904,7 @@ def run_pipeline(cfg: dict, src_path: Path, out_dir: Path) -> tuple[dict, int]:
             "deterministic_seed": cfg["seed"],
             "audio_wav_ready": bundle_meta["audio_wav"] is not None,
         },
+        "visual_review": "not_performed",
     }
     (out_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     return report, 0
@@ -716,6 +925,7 @@ def main() -> None:
     parser.add_argument("--subtitle", default="", help="Optional lookbook subtitle")
     parser.add_argument("--fps", type=int, default=60, help="Output fps (24-60)")
     parser.add_argument("--duration", type=float, default=19.5, help="Output duration in seconds")
+    parser.add_argument("--renderer", default="auto", help="auto | python | hyperframes")
     args = parser.parse_args()
 
     out_dir = Path(args.out).expanduser()
@@ -747,6 +957,7 @@ def main() -> None:
                 "subtitle": args.subtitle,
                 "fps": args.fps,
                 "duration": args.duration,
+                "renderer": args.renderer,
             }
             base_dir = Path.cwd()
         else:

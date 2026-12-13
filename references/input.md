@@ -17,6 +17,7 @@ Agent 观察原图后直接构造 JSON 对象传入 `--config-json`，不要求�
 | `subtitle` | 可选 | 可选副标题（最长 60 字符）；通常省略以保持画面干净利落。 |
 | `fps` | 可选 | 帧率，范围 `24`～`60`，默认 `60`。 |
 | `duration` | 可选 | 视频总时长（秒），范围 `14.0`～`24.0`，默认 `19.5`。 |
+| `renderer` | 可选 | 渲染路径，默认 `"auto"`（优先单命令本地直出 `outputs/final.mp4`，缺本地编码器时自动回退离线工程包）；可选 `"python"` 或 `"hyperframes"`。 |
 | `seed` | 可选 | 确定性随机种子，默认 `20260401`。 |
 
 ---
@@ -29,9 +30,10 @@ Agent 观察原图后直接构造 JSON 对象传入 `--config-json`，不要求�
 | :--- | :--- |
 | **1. 投放原图** | `sandbox_upload_files`：将用户原图投放到 `/workspace`（如 `"work_gridpop/source.jpg"`），后续一律使用返回确认的沙箱相对路径。无需调用抠图工具。 |
 | **2. 投放 Skill 包** | `sandbox_upload_skills`：将已确认的完整 Skill 包投放到当前沙箱，取得真实包路径（包含 `scripts/` 与 `assets/`）。 |
-| **3. 单命令打包** | `sandbox_exec_command`：`cwd` 设为 `"."`（即 `/workspace`），执行下方固定 `python3` 命令，1 秒内产出零外链 `bundle/` 与同步 WAV 音轨。 |
-| **4. 云渲染 MP4** | `render_hyperframes_video`：按 stdout 返回的 `bundle.relative_path` 与 `render_params` 提交渲染并等待最终 MP4 完成。 |
-| **5. 发布成片卡片** | `sandbox_download_files`：将最终 MP4 的工作区相对路径**同时填入 `file_paths` 和 `publish_file_paths`**，等待异步终态成功；禁止使用 `send_markdown_card` 发布视频成片。 |
+| **3. 单命令合成** | `sandbox_exec_command`：`cwd` 设为 `"."`（即 `/workspace`），执行下方固定 `python3` 命令，直接产出 `outputs/final.mp4`、`work/qa_keyframes.png` 与离线 `bundle/`。 |
+| **4. 私下看图质检** | `sandbox_download_files`：**仅传 `file_paths`**（填入 `qa.keyframes_relative_path`），**省略 `publish_file_paths`**，在内部检查 6 帧关键画面。 |
+| **5. 备选云渲染** | `render_hyperframes_video`：仅当 stdout 返回 `status: "needs_hyperframes_render"` 时调用，使用 `bundle.relative_path` 与 `render_params` 提交并等待最终 MP4 完成。 |
+| **6. 发布成片卡片** | `sandbox_download_files`：将最终 MP4 的工作区相对路径（`artifact.relative_path`）**同时填入 `file_paths` 和 `publish_file_paths`**，等待异步终态成功；禁止使用 `send_markdown_card` 发布视频成片。 |
 
 ---
 
